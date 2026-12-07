@@ -7,8 +7,36 @@ import time
 import concurrent.futures
 
 # --- CONSTANT INVESTMENT SETTINGS ---
-INVESTMENT_PER_TRADE = 100000
-TOTAL_PORTFOLIO_CAPITAL = 1000000
+# Trades entered BEFORE the cutover date keep the old amount (Rs 1 lakh),
+# so the old history's Rs P&L does not change. Trades entered ON or AFTER
+# the cutover date use the new amount (Rs 2 lakh).
+OLD_INVESTMENT_PER_TRADE = 100000
+INVESTMENT_PER_TRADE = 200000
+INVESTMENT_CUTOVER_DATE = pd.Timestamp(2026, 12, 7)   # 7/12/2026
+TOTAL_PORTFOLIO_CAPITAL = 1000000                      # 10 x 1L earlier = 5 x 2L now
+
+def parse_entry_date(value):
+    """Entry Date (column D) -> Timestamp, or NaT if it cannot be read."""
+    if isinstance(value, pd.Timestamp):
+        return value
+    txt = str(value).strip().split(' ')[0]
+    if txt == '' or txt.lower() in ('nan', 'nat', '--', 'none'):
+        return pd.NaT
+    d = pd.to_datetime(txt, format='%d/%m/%Y', errors='coerce')
+    if pd.isna(d):
+        d = pd.to_datetime(txt, dayfirst=True, errors='coerce')
+    return d
+
+def investment_for(entry_date_value):
+    """Rs amount for one trade, based on its Entry Date."""
+    d = parse_entry_date(entry_date_value)
+    if pd.isna(d):
+        return INVESTMENT_PER_TRADE
+    return OLD_INVESTMENT_PER_TRADE if d.normalize() < INVESTMENT_CUTOVER_DATE else INVESTMENT_PER_TRADE
+
+def lakh_label(amount):
+    lakhs = amount / 100000
+    return f"{lakhs:g}L"
 
 st.set_page_config(page_title="TRADE LOG SYSTEM", page_icon="📈", layout="wide")
 
@@ -126,18 +154,19 @@ def draw_card(row):
         date_str = f"ENTRY: {entry_date}"
 
         entry_p_val = safe_float(row.get('Entry Price', 0))
+        trade_investment = investment_for(row.get('Entry Date', ''))
         
         if status in ["TARGET HIT", "SL HIT", "TRAIL EXIT", "REPLACED"]:
             exit_p_val = safe_float(row.get('Exit Price', 0))
             if exit_p_val == 0: exit_p_val = safe_float(row.get('Live Price', 0)) 
             calculated_pnl_pct = ((exit_p_val - entry_p_val) / entry_p_val) * 100 if entry_p_val > 0 and exit_p_val > 0 else 0.0
-            calculated_pnl_amount = (calculated_pnl_pct / 100) * INVESTMENT_PER_TRADE
+            calculated_pnl_amount = (calculated_pnl_pct / 100) * trade_investment
             change_str, change_color, pnl_title = "CLOSED", "#64748b", "REALIZED P&L"
             display_price = exit_p_val if exit_p_val > 0 else safe_float(row.get('Live Price', 0))
             price_title = "Exit Price"
         else:
             display_price = safe_float(row.get('Live Price', 0))
-            price_title, pnl_title = "Live Price", "LIVE P&L (₹1L)"
+            price_title, pnl_title = "Live Price", f"LIVE P&L (₹{lakh_label(trade_investment)})"
             
             try:
                 t_change_raw = str(row.iloc[5]).strip()
@@ -152,7 +181,7 @@ def draw_card(row):
             
             change_color = "#10b981" if "+" in change_str else "#ef4444" if "-" in change_str else "inherit"
             calculated_pnl_pct = ((display_price - entry_p_val) / entry_p_val) * 100 if entry_p_val > 0 and display_price > 0 else safe_float(row.get('Live P&L %', 0))
-            calculated_pnl_amount = (calculated_pnl_pct / 100) * INVESTMENT_PER_TRADE
+            calculated_pnl_amount = (calculated_pnl_pct / 100) * trade_investment
 
         if status == "WAITING": pnl_html = '<span style="font-weight: 800; opacity: 0.5;">--</span>'
         elif calculated_pnl_amount > 0: pnl_html = f'<span style="color: #10b981; font-weight: 800;">+₹{calculated_pnl_amount:,.0f} <span style="font-size:0.6rem; opacity:0.8;">(+{calculated_pnl_pct:.2f}%)</span></span>'
@@ -212,9 +241,10 @@ if not df.empty:
     closed_trades_df = df[df['Status_Clean'].isin(["SL HIT", "TARGET HIT", "TRAIL EXIT", "REPLACED"])]
     
     total_active, total_closed = len(active_trades_df), len(closed_trades_df)
-    cumulative_active_amount = sum([(((safe_float(row.get('Live Price', 0)) - safe_float(row.get('Entry Price', 0))) / safe_float(row.get('Entry Price', 0))) * INVESTMENT_PER_TRADE) for _, row in active_trades_df.iterrows() if safe_float(row.get('Entry Price', 0)) > 0 and safe_float(row.get('Live Price', 0)) > 0])
+    cumulative_active_amount = sum([(((safe_float(row.get('Live Price', 0)) - safe_float(row.get('Entry Price', 0))) / safe_float(row.get('Entry Price', 0))) * investment_for(row.get('Entry Date', ''))) for _, row in active_trades_df.iterrows() if safe_float(row.get('Entry Price', 0)) > 0 and safe_float(row.get('Live Price', 0)) > 0])
     
-    total_invested_amount = total_active * INVESTMENT_PER_TRADE
+    total_invested_amount = sum([investment_for(row.get('Entry Date', '')) for _, row in active_trades_df.iterrows()])
+    total_invested_lakh = f"{total_invested_amount / 100000:g}"
     cumulative_active_pct = (cumulative_active_amount / total_invested_amount) * 100 if total_invested_amount > 0 else 0.0
     pnl_color, pnl_sign = ("#10b981", "+") if cumulative_active_amount > 0 else ("#ef4444", "") if cumulative_active_amount < 0 else ("inherit", "")
     
@@ -223,7 +253,7 @@ if not df.empty:
     <div style="display: flex; gap: 10px; margin-bottom: 20px;">
         <div style="flex: 1; padding: 12px; border-radius: 8px; border: 1px solid rgba(59, 130, 246, 0.2); background: rgba(59, 130, 246, 0.05); text-align: center;">
             <div style="font-size: 0.7rem; font-weight: 700; opacity: 0.7; text-transform: uppercase;">Total Invested</div>
-            <div style="font-size: 1.2rem; font-weight: 900;">₹{total_active} Lakh</div>
+            <div style="font-size: 1.2rem; font-weight: 900;">₹{total_invested_lakh} Lakh</div>
         </div>
         <div style="flex: 1; padding: 12px; border-radius: 8px; border: 1px solid rgba(59, 130, 246, 0.2); background: rgba(59, 130, 246, 0.05); text-align: center;">
             <div style="font-size: 0.7rem; font-weight: 700; opacity: 0.7; text-transform: uppercase;">Active / Closed</div>
@@ -273,7 +303,8 @@ if not df.empty:
 
             history_df['Trade P&L (%) Num'] = history_df.apply(calculate_closed_pnl, axis=1)
             history_df['Entry Price Num'] = history_df['Entry Price'].apply(lambda x: safe_float(x))
-            history_df['Trade P&L (₹)'] = (history_df['Trade P&L (%) Num'] / 100) * INVESTMENT_PER_TRADE
+            history_df['Trade Investment'] = history_df['Entry Date'].apply(investment_for)
+            history_df['Trade P&L (₹)'] = (history_df['Trade P&L (%) Num'] / 100) * history_df['Trade Investment']
 
             total_cumulative_pnl_amount = history_df['Trade P&L (₹)'].sum()
             total_cumulative_pnl_pct = (total_cumulative_pnl_amount / TOTAL_PORTFOLIO_CAPITAL) * 100
