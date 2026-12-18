@@ -99,7 +99,7 @@ def safe_float(val, default=0.0):
     try: return float(val_str.replace('%', '').replace(',', '').replace('+', ''))
     except: return default
 
-@st.cache_data(ttl=1800)
+@st.cache_data(ttl=1800, max_entries=30)
 def get_live_news(company_name):
     try:
         clean_name = str(company_name).split()[0].replace("&", "")
@@ -117,7 +117,7 @@ SHEET_ID = "1rsrmQMe8hbjGfsAx7039oMPdmqwWC5hHCpEFQSlVH9o"
 MAIN_GID = "1424037063"
 MAIN_CSV_URL = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=csv&gid={MAIN_GID}"
 
-@st.cache_data(ttl=5)
+@st.cache_data(ttl=55, max_entries=1)
 def load_data():
     try:
         data = pd.read_csv(MAIN_CSV_URL)
@@ -126,15 +126,6 @@ def load_data():
         data['Status_Clean'] = data['Status'].astype(str).str.strip().str.upper() if 'Status' in data.columns else "IN TRADE"
         return data
     except Exception: return pd.DataFrame()
-
-df = load_data()
-
-if not df.empty:
-    active_df = df[df['Status_Clean'].isin(["IN TRADE"])]
-    if not active_df.empty:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-            for _, row in active_df.iterrows():
-                executor.submit(get_live_news, str(row.get('Company Name', '--')))
 
 def draw_card(row):
     with st.container(border=True):
@@ -236,7 +227,17 @@ def draw_card(row):
             with btn1: st.link_button("DATA", f"https://www.screener.in/company/{clean_symbol}/", use_container_width=True)
             with btn2: st.link_button("CHART", f"https://in.tradingview.com/chart/?symbol={raw_symbol}", use_container_width=True)
 
-if not df.empty:
+# Auto-refresh every 60 s. A "fragment" reruns only this part of the page in the
+# same session (newer Streamlit). The old time.sleep(60) + st.rerun() loop kept a
+# sleeping copy of the whole script alive for every open browser tab, which
+# used up the app's memory.
+_fragment = getattr(st, "fragment", None) or getattr(st, "experimental_fragment", None)
+
+def render_dashboard():
+    df = load_data()
+    if df.empty:
+        st.info("Waiting for sheet data...")
+        return
     active_trades_df = df[df['Status_Clean'].isin(["IN TRADE"])]
     closed_trades_df = df[df['Status_Clean'].isin(["SL HIT", "TARGET HIT", "TRAIL EXIT", "REPLACED"])]
     
@@ -368,5 +369,19 @@ if not df.empty:
         else:
             st.info("No closed trades found in history yet.")
 
-time.sleep(60)
-st.rerun()
+if _fragment is not None:
+    try:
+        _auto = _fragment(run_every=60)
+    except TypeError:
+        _auto = None
+    if _auto is not None:
+        _auto(render_dashboard)()
+    else:
+        render_dashboard()
+        time.sleep(60)
+        st.rerun()
+else:
+    # very old Streamlit without fragments: keep the old refresh loop
+    render_dashboard()
+    time.sleep(60)
+    st.rerun()
